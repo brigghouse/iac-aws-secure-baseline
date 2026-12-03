@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars and edit. terraform.tfvars is git-ignored.
+region              = "eu-west-2"
+allowed_account_ids = ["111111111111"] # placeholder, replace with your account ID
+name_prefix         = "baseline-dev"
+vpc_cidr            = "10.20.0.0/16"
+availability_zones  = ["eu-west-2a", "eu-west-2b"]
+alert_email         = "security-alerts@example.com"
+
+break_glass_trusted_principal_arns = [
+  "arn:aws:iam::111111111111:user/break-glass-operator",
+]
