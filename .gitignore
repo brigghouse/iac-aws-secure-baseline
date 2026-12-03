@@ -1,0 +1,33 @@
+# Terraform working files
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+tfplan*
+plan.json
+
+# Variable files can hold account IDs and e-mail addresses
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Lock files are committed for environments/ (they pin provider hashes)
+# but not for modules/, which are consumed by environments.
+modules/**/.terraform.lock.hcl
+
+# Local tooling output
+.checkov/
+results.sarif
+.DS_Store
+
+# Rendered plan JSON (make policy)
+.plans/
+.tf-plugin-cache/
+__pycache__/
