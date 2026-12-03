@@ -1,0 +1,246 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: "1.17.3"
+  TFLINT_VERSION: "v0.66.0"
+  CHECKOV_VERSION: "3.4.14"
+  TRIVY_VERSION: "v0.77.0"
+  OPA_VERSION: "v1.23.0"
+  OPA_SHA256: "5a3fe2aee94c370a5cdf59acca2101e2a48ae17d2cf911d45f0af6cdd3fe4e6a"
+  CONFTEST_VERSION: "0.71.1"
+  CONFTEST_SHA256: "c3f6b2a753bd56e377a1e51a95ae3e057f926f2e9139f7d5b5dfbbaf810f7985"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint (checksum verified)
+        run: |
+          curl -sSfL -o actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum --check --strict
+          tar xzf actionlint.tgz actionlint
+      - name: Lint workflows
+        run: ./actionlint -color
+
+  fmt:
+    name: terraform fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -diff
+
+  validate-test:
+    name: validate + test (${{ matrix.dir }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - modules/kms
+          - modules/logging
+          - modules/network
+          - modules/iam
+          - modules/detect
+          - environments/dev
+          - environments/org
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: terraform init
+        working-directory: ${{ matrix.dir }}
+        run: terraform init -backend=false -input=false
+      - name: terraform validate
+        working-directory: ${{ matrix.dir }}
+        run: terraform validate
+      - name: terraform test (mocked AWS provider, plan only)
+        working-directory: ${{ matrix.dir }}
+        run: terraform test
+
+  tflint:
+    name: tflint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+      - name: tflint --init
+        run: tflint --init
+        env:
+          # Avoids GitHub API rate limits when downloading the AWS ruleset.
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: tflint
+        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+  checkov:
+    name: checkov
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install checkov
+        run: python -m pip install --disable-pip-version-check "checkov==${CHECKOV_VERSION}"
+      - name: checkov (fails on any unskipped finding)
+        run: checkov --directory . --framework terraform --quiet --compact
+
+  trivy:
+    name: trivy config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+  policy:
+    name: opa + conftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Install opa and conftest (checksum verified)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/bin/opa" "https://github.com/open-policy-agent/opa/releases/download/${OPA_VERSION}/opa_linux_amd64_static"
+          echo "${OPA_SHA256}  $RUNNER_TEMP/bin/opa" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/bin/opa"
+          curl -sSfL -o conftest.tgz "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          echo "${CONFTEST_SHA256}  conftest.tgz" | sha256sum --check --strict
+          tar xzf conftest.tgz -C "$RUNNER_TEMP/bin" conftest
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: opa check + unit tests
+        run: |
+          opa fmt --list --fail policy
+          opa check --strict policy
+          opa test policy --verbose
+      - name: Render plans (real provider, local STS stub, no AWS account)
+        run: |
+          ./scripts/plan-json.sh environments/dev "$RUNNER_TEMP/plans/dev.json"
+          ./scripts/plan-json.sh environments/org "$RUNNER_TEMP/plans/org.json"
+      - name: conftest
+        run: conftest test --all-namespaces --policy policy "$RUNNER_TEMP/plans/dev.json" "$RUNNER_TEMP/plans/org.json"
+
+  mutation:
+    name: mutation check
+    needs: [validate-test, policy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.tf-plugin-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Install conftest (checksum verified)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" "$TF_PLUGIN_CACHE_DIR"
+          curl -sSfL -o conftest.tgz "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          echo "${CONFTEST_SHA256}  conftest.tgz" | sha256sum --check --strict
+          tar xzf conftest.tgz -C "$RUNNER_TEMP/bin" conftest
+          rm conftest.tgz
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Break each control and expect a failing check
+        run: python3 scripts/mutation_check.py
+
+  summary:
+    name: summary
+    if: always()
+    needs: [actionlint, fmt, validate-test, tflint, checkov, trivy, policy, mutation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Write job summary
+        env:
+          ACTIONLINT: ${{ needs.actionlint.result }}
+          FMT: ${{ needs.fmt.result }}
+          VALIDATE_TEST: ${{ needs.validate-test.result }}
+          TFLINT: ${{ needs.tflint.result }}
+          CHECKOV: ${{ needs.checkov.result }}
+          TRIVY: ${{ needs.trivy.result }}
+          POLICY: ${{ needs.policy.result }}
+          MUTATION: ${{ needs.mutation.result }}
+        run: |
+          row() {
+            case "$2" in
+              success) mark="pass" ;;
+              skipped) mark="skipped" ;;
+              cancelled) mark="cancelled" ;;
+              *) mark="FAIL" ;;
+            esac
+            echo "| $1 | $mark |" >> "$GITHUB_STEP_SUMMARY"
+          }
+          {
+            echo "## Security baseline checks"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          row "actionlint (workflow lint)" "$ACTIONLINT"
+          row "terraform fmt" "$FMT"
+          row "terraform validate + test (7 roots)" "$VALIDATE_TEST"
+          row "tflint (terraform + aws rulesets)" "$TFLINT"
+          row "checkov" "$CHECKOV"
+          row "trivy config (HIGH, CRITICAL)" "$TRIVY"
+          row "opa test + conftest on plan JSON" "$POLICY"
+          row "mutation check (tests fail when a control is broken)" "$MUTATION"
+          for r in "$ACTIONLINT" "$FMT" "$VALIDATE_TEST" "$TFLINT" "$CHECKOV" "$TRIVY" "$POLICY" "$MUTATION"; do
+            [ "$r" = "success" ] || exit 1
+          done
