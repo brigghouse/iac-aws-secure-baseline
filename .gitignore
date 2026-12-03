@@ -6,6 +6,8 @@ crash.log
 crash.*.log
 *.tfplan
 tfplan*
+# ...but not the shared Rego helpers, which share the name
+!policy/lib/tfplan.rego
 plan.json
 
 # Variable files can hold account IDs and e-mail addresses
